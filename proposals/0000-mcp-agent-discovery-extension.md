@@ -159,7 +159,7 @@ The extension defines the following wire types:
 
 ```typescript
 interface AgentCard {
-  /** Unique identifier for this agent within the server's visible roster. */
+  /** Non-empty identifier, unique within the server's visible roster. */
   name: string;
 
   /** Optional human-readable summary of the agent's purpose. */
@@ -223,7 +223,10 @@ interface AgentListChangedNotification extends Notification {
 }
 ```
 
-Each agent name **MUST** be unique within the roster visible to the requesting client.
+Each agent name **MUST** be a non-empty string and **MUST** be unique within the roster
+visible to the requesting client. Names are compared as exact, case-sensitive strings.
+An `agents/get` request whose `name` is empty or matches no visible agent is handled as
+an unknown agent (see Error Handling).
 Servers **MAY** associate the same tool with more than one agent. Tool names are
 server-scoped; this extension does not create agent-local tool namespaces. If the
 same tool name appears under multiple agents, it **MUST** identify the same server-wide
@@ -309,6 +312,17 @@ other operational purposes. Existing systems that already call `tools/list` **MA
 that behavior for indexing, schema validation, and other host operations. Progressive
 disclosure concerns which tool schemas the host presents to the model's routing context,
 not whether the host requests or stores the complete catalog.
+
+#### Streamable HTTP: Routing Headers
+
+When sending `agents/list` or `agents/get` over Streamable HTTP, the client **MUST**
+set `Mcp-Method` to the JSON-RPC method name, as required by
+[SEP-2243](https://modelcontextprotocol.io/seps/2243-http-standardization).
+For `agents/get`, the client **MUST** also set `Mcp-Name` to the value of `params.name`.
+`agents/list` does not require `Mcp-Name`.
+
+The [Streamable HTTP request metadata rules](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/streamable-http#request-metadata)
+govern header value encoding and server validation.
 
 #### Listing Agents
 
@@ -490,6 +504,28 @@ the error `data` object:
   omitting tools from the intersection. Clients **SHOULD NOT** automatically retry the
   same request; they **MAY** refresh discovery state (for example after cache expiry or
   `notifications/agents/list_changed`) before attempting a new request.
+
+Clients **MUST** identify these conditions by the JSON-RPC error `code` and
+`data.reason` alone. The error `message` is human-readable text; its content is not
+specified by this extension, and servers **MAY** use any message (for example,
+`agent "workflow-agent" not found`). Clients **MUST NOT** depend on the `message`
+value.
+
+Example `agent_not_found` error:
+
+```jsonc
+{
+  "jsonrpc": "2.0",
+  "id": 2,
+  "error": {
+    "code": -32602,
+    "message": "agent \"workflow-agent\" not found",
+    "data": {
+      "reason": "agent_not_found"
+    }
+  }
+}
+```
 
 Authorization and existence handling for restricted agents is described under
 Security Implications.
