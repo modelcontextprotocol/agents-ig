@@ -182,7 +182,7 @@ The `keys` URL serves a JWK Set ([RFC 7517 §5](https://www.rfc-editor.org/rfc/r
 | `nbf`, `exp` | Seconds since the epoch. The key is valid from `nbf` (inclusive) to `exp` (exclusive). |
 | `revoked` | Boolean. A key whose `revoked` is present and not `false` is revoked. |
 
-A client MUST fetch the key set over HTTPS. Step 3 of [Checking a Statement](#checking-a-statement) says how these members are used.
+A client MUST fetch the key set over HTTPS, with one exception for local development and testing. A server running on a loopback host (`localhost`, `127.0.0.1` or `[::1]`) MAY advertise a `keys` URL with plain HTTP to a loopback host, as OAuth allows for loopback redirect URIs ([RFC 8252, Section 7.3](https://www.rfc-editor.org/rfc/rfc8252#section-7.3)), and a client connected to that server MAY fetch it. Traffic to a loopback address never leaves the machine, so no network attacker can substitute the keys. A client MUST NOT fetch a plain-HTTP `keys` URL advertised by a server that is not itself on a loopback host: such a URL would point the client at its own machine. Step 3 of [Checking a Statement](#checking-a-statement) says how these members are used.
 
 *Non-normative example*, with an Ed25519 key (RFC 8037) and an ML-DSA-65 key (RFC 9964):
 
@@ -318,6 +318,8 @@ No message or wire change, so the revision stays `"0.5"`.
 2. **Composition with Tasks** (new subsection). When a call runs as a task, the statement rides in the `CallToolResult` returned for the completed task, names the original invocation identifier, is minted at the terminal status, and outlives the task. From @LucaButBoring's suggestion that the task's result inherit the same semantics, minted on completion since `disposition` has no useful in-progress state. No new message or member.
 
 3. **The task identifier in the statement** (Composition with Tasks, items 1 and 5). A statement for a call run as a task carries `task`, and the invocation identifier is the idempotency key for task creation. This closes two failure modes: a retry after a lost response creating a second task, and a statement for one task being presented for another. `task` appears only for calls run as tasks, and the checking steps are unchanged, so the revision stays `"0.5"`. From @LucaButBoring's question on how the task identifier relates to the invocation identifier.
+
+4. **Plain HTTP for a key set on a loopback host** ([Key Set](#key-set)). A server running on `localhost`, `127.0.0.1` or `[::1]` may advertise a plain-HTTP `keys` URL on a loopback host, so a server can be run and tested locally, as every MCP conformance fixture is. A client accepts it only from a server that is itself on a loopback host. Everything else still requires HTTPS, and the revision stays `"0.5"`. Found while writing the conformance scenario (modelcontextprotocol/conformance#640), where a strict HTTPS check would fail every local fixture.
 
 ## Open Questions
 
