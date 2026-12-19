@@ -1,0 +1,35 @@
+[project]
+name = "mcp-call-statements"
+version = "0.1.0a1"
+description = "The io.modelcontextprotocol/call-statements MCP extension (revision 0.5): signed call statements for tool calls, on the MCP Python SDK's extension API"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "Apache-2.0" }
+authors = [{ name = "Staford Titus Selvaraj" }]
+dependencies = [
+    # The SDK's extension points (SEP-3371) are on main but not yet released, so this
+    # pins the merge commit of modelcontextprotocol/python-sdk#4137. Move to a version
+    # range ("mcp>=2.X,<2.Y") once a release carries them.
+    "mcp @ git+https://github.com/modelcontextprotocol/python-sdk@f0f5f9173da2aa2461f90a95f3914833898cca48",
+    "cryptography>=42",
+]
+
+[project.optional-dependencies]
+test = ["pytest>=8.4"]
+
+[project.scripts]
+call-statements-fixture = "mcp_call_statements.conformance_fixture:main"
+call-statements-check = "mcp_call_statements.check:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.metadata]
+allow-direct-references = true
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/mcp_call_statements"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

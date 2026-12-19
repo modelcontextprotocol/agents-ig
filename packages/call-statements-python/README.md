@@ -1,0 +1,197 @@
+# call-statements-python
+
+A Python implementation of the `io.modelcontextprotocol/call-statements` extension, revision 0.5
+([agents-ig#31](https://github.com/modelcontextprotocol/agents-ig/pull/31),
+`proposals/0000-amep-evidence-extension.md`), on the extension points of the
+[MCP Python SDK](https://github.com/modelcontextprotocol/python-sdk) (SEP-3371,
+python-sdk#4137).
+
+A server that opts in returns one signed **call statement** per `tools/call`: whether the call
+ran (`completed`, `not_executed` or `failed_after_effects`), how many effects it had, and the
+SHA-256 of the arguments as the server received them. It is the second implementation of the
+proposal, written from the proposal text. The first is the TypeScript reference on the
+TypeScript SDK's extension API.
+
+## Install
+
+The SDK's extension points are on `main` but not yet in a release, so the package pins the merge
+commit of python-sdk#4137 (`f0f5f917`):
+
+```bash
+uv venv && uv pip install -e ".[test]"
+```
+
+When a release carries the extension points, the pin becomes a version range.
+
+## Server
+
+```python
+import time
+from mcp.server import MCPServer
+from mcp_call_statements import CallStatements, SigningKey, current_call, serve_key_set
+
+now = int(time.time())
+key = SigningKey.generate("tickets-observer-1", nbf=now, exp=now + 90 * 86400)
+statements = CallStatements(
+    key,
+    keys_url="https://tools.example/.well-known/call-statement-keys.json",
+    observed_by="server:tickets.example",
+)
+mcp = MCPServer("tickets", extensions=[statements])
+serve_key_set(mcp, statements, "/.well-known/call-statement-keys.json")
+
+
+@mcp.tool()
+def close_ticket(ticket: str) -> str:
+    call = current_call()
+    if ticket.startswith("locked-"):
+        call.not_executed()          # refused before doing anything
+        raise ValueError("ticket is locked")
+    tickets.close(ticket)            # the effect
+    call.effect()                    # recorded once it has happened
+    return "closed"
+```
+
+What the extension does:
+
+- **Negotiation.** `settings()` gives `{revision: "0.5", keys, receiptRecovery}`, which the SDK
+  advertises in `server/discover` (2026-07-28) or in the `initialize` result (2025-11-25 and
+  earlier). A call gets a statement only if the client advertised revision `"0.5"` with
+  `wantsReceipts: true`: from the request's `_meta` client capabilities on 2026-07-28, which are
+  authoritative for that request, and from `initialize` on earlier versions. A client revision
+  the server does not know does not enable the extension.
+- **Invocation identifier.** Taken from `params._meta["io.modelcontextprotocol/invocation-id"]`
+  (a string of at most 256 characters, in NFC) and echoed in the statement. It is a correlation
+  value only, never used for authorization. A call without one gets no statement.
+- **`args_digest`.** The middleware reads the raw request params, so the digest is SHA-256 over
+  the RFC 8785 (JCS) form of the arguments exactly as received, before validation or defaults
+  (`{}` when there were none). JCS is implemented in `jcs.py` and tested against the RFC 8785
+  number vectors.
+- **Dispositions.** The tool says what it did through `current_call()`:
+
+  | The call | Statement |
+  |---|---|
+  | returned a normal result | `completed`, with the effects recorded (0 or more) |
+  | failed after recording effects | `failed_after_effects`, with the count |
+  | failed after `not_executed()`, with no effects | `not_executed`, 0 |
+  | called `unknown()` | none |
+  | failed with nothing recorded and nothing said | none |
+
+  The last row is deliberate: a tool that crashed may have executed a downstream effect it never
+  got to record, so the server cannot tell, and the proposal says it then returns no statement
+  rather than a wrong `not_executed`.
+- **Signing.** Ed25519 over `"AMEP-v0.3" 0x00 "call_statement" 0x00 || JCS(statement without
+  proof)`, with `proof: {alg: "Ed25519", kid, v: 2, sig}` and `sig` in lowercase hex. Minting
+  refuses impossible statements (`not_executed` with effects, a key without the `observer` role,
+  numbers outside the I-JSON safe range, strings not in NFC).
+- **Key set.** `key_set()` is a JWK Set (RFC 7517 §5) with RFC 8037 Ed25519 keys and the
+  extension's `roles`, `nbf`, `exp` and `revoked`. The `keys` URL must be HTTPS; plain HTTP is
+  accepted on the server side for a loopback host only (`localhost`, `127.0.0.0/8`, `[::1]`), for
+  servers tested on the machine they run on.
+- **Recovery.** Each statement is stored before the result is returned (in memory for a week by
+  default; pass your own `StatementStore` for durable storage) and served through
+  `resources/read` at `receiptRecovery` (`amep-receipt://{invocation}`) as
+  `{"call_statement": {...}}`. These resources are never listed. A statement for a call that
+  ended in a JSON-RPC error, but whose outcome is known, is stored too, so it can be recovered.
+
+Composition with Tasks is not implemented here: this package signs statements for direct calls
+only, and never sets `task` (the proposal allows that).
+
+## Client
+
+```python
+from mcp import Client
+from mcp_call_statements import CallStatementsClient
+
+async with Client(url, extensions=[CallStatementsClient()]) as client:
+    await client.call_tool("close_ticket", {"ticket": "T-78"})
+    statements = client.extension(CallStatementsClient)
+    sent = statements.last                            # invocation, arguments, statement
+    verdict = await statements.check(sent.invocation)  # fetches the key set over HTTPS
+    if verdict.evidence and verdict.arguments_match:
+        print(verdict.disposition, verdict.effect_count)
+```
+
+The client advertises `{revision: "0.5", wantsReceipts: true}` and gives every `tools/call` a
+fresh invocation identifier (`i-` and 128 random bits in base64url) unless the caller set one. A
+malformed statement never fails the call. `recover(invocation)` reads a lost statement through
+`resources/read`; when that fails, the outcome is not established, which is neither evidence that
+the call ran nor that it didn't.
+
+## Checking a statement
+
+`check_statement(statement, key_set, invocation=..., arguments=...)` runs the proposal's four
+steps with no SDK involved:
+
+1. `invocation` equals the identifier sent;
+2. `args_digest` equals the SHA-256 of the JCS form of the arguments sent;
+3. `proof.kid` names exactly one key in the set, whose `alg` equals `proof.alg`, with the
+   `observer` role, not revoked, with `nbf <= t < exp`, and the signature verifies. Ed25519
+   acceptance is strict: canonical `R` and `S`, and no small-order or non-canonical public keys.
+   Any other `alg` is reported as unsupported;
+4. the disposition and count are possible.
+
+Failing step 1 or 3 means the statement is not evidence. Passing them but failing step 2 is
+evidence of a different fact, that something between client and server changed the arguments
+(`arguments_match` is `False`), as the clarification to revision 0.5 says.
+
+From the command line:
+
+```bash
+call-statements-check --statement statement.json --keys jwks.json \
+    --invocation i-RjQ2kcUM5rdq4lgZo4xZKw --arguments args.json
+```
+
+Exit status 0 is evidence for the call described, 2 is evidence that the arguments were changed,
+and 1 is not evidence.
+
+## Tests and conformance
+
+```bash
+.venv/bin/python -m pytest
+```
+
+106 tests: the RFC 8785 vectors, signing and the checking steps (including tampered statements,
+key windows, revocation, roles and strict Ed25519), and the extension end to end on the SDK's own
+`Client` and `MCPServer`, in-process and over JSON-RPC streams, on both 2026-07-28 and 2025-11-25.
+
+The conformance fixture (`call-statements-fixture`, in `conformance_fixture.py`) serves the
+diagnostic tool `call_statements_conformance_fixture` (`{outcome, effects}`) over streamable
+HTTP, with its key set on the loopback address. Against the scenario `sep-9997-call-statements`
+(the conformance PR for this extension):
+
+```bash
+call-statements-fixture --port 3420
+node dist/index.js server --url http://127.0.0.1:3420/mcp \
+    --scenario sep-9997-call-statements --spec-version 2026-07-28 --force
+node dist/index.js server --url http://127.0.0.1:3420/mcp \
+    --scenario sep-9997-call-statements --spec-version 2025-11-25 --force
+```
+
+Both pass 27/27. (`--force` is needed because extension scenarios are not on the spec timeline.)
+
+## Interoperability with the TypeScript reference
+
+Checked both ways, on 2026-07-28 and 2025-11-25 over streamable HTTP:
+
+- This package's client called both conformance fixtures (Python and TypeScript). Every
+  statement returned, and every one recovered through `resources/read`, passed this package's
+  checker, and the `unknown` outcome got no statement from either server.
+- The TypeScript reference's checker (`checkStatement` in `packages/mcp-evidence`) accepted all
+  16 statements (8 from each server), and rejected copies with a changed count, another
+  invocation, changed arguments or a corrupted signature.
+- `args_digest` over ten sets of awkward arguments (number formatting, escapes, UTF-16 member
+  order, non-BMP characters) equals the digest from the JCS in the conformance suite in all ten.
+
+Two differences between the implementations came up, both where the proposal is quiet:
+
+- A successful call that executed no effects is `completed` with `effect_count: 0` here; the
+  TypeScript reference signs `not_executed` for it.
+- The TypeScript reference refuses to digest arguments that hold numbers beyond ±2^53, applying
+  the I-JSON rule for statements to the arguments as well. Here the arguments are digested as
+  RFC 8785 does it (a number becomes the nearest double), and the I-JSON rule applies only to the
+  statement itself.
+
+## License
+
+Apache-2.0, as the rest of this repository.
