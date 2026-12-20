@@ -85,8 +85,12 @@ What the extension does:
   (`{}` when there were none). JCS is implemented in `jcs.py` and tested against the RFC 8785
   number vectors. Arguments holding a number outside I-JSON (an `int` beyond ±(2^53 − 1), or a
   `float` beyond it or not finite, such as `1e21` or `inf`) canonicalize differently across
-  implementations (AMEP spec 12.1, "Number range"). The call still runs, and the statement
-  carries `args_unbound: "non_ijson_number"` instead of `args_digest`.
+  implementations (AMEP spec 12.1, "Number range"); `1e400` is worse than imprecise, since
+  JavaScript parses it to `Infinity` and `JSON.stringify` writes that as `null`, changing its
+  type. The call still runs, and the statement carries `args_unbound: "non_ijson_number"` instead
+  of `args_digest`, with `args_unbound_paths`: the JSON Pointer (RFC 6901) of each such number,
+  sorted by UTF-16 code units, never its value (`{"order": {"lines": [{"qty": 1}, {"qty": 2**60}]}}`
+  gives `["/order/lines/1/qty"]`). Member names are copied as they arrived, never normalized.
 - **Dispositions.** The tool says what it did through `current_call()`:
 
   | The call | Statement |
@@ -94,7 +98,8 @@ What the extension does:
   | returned a normal result after recording effects | `completed`, with the count |
   | failed after recording effects | `failed_after_effects`, with the count |
   | said `not_executed()`, with no effects | `not_executed`, 0 |
-  | returned a normal result with no effects, from a tool registered with `readOnlyHint: true` or one that called `record_no_effect()` | `completed`, 0 |
+  | returned a normal result with no effects, and called `record_no_effect()` | `completed`, 0, `effects_basis: "tool_affirmed"` |
+  | returned a normal result with no effects, from a tool registered with `readOnlyHint: true` | `completed`, 0, `effects_basis: "declared_readonly"` |
   | called `unknown()` | none |
   | returned a normal result with nothing recorded and nothing known | none |
   | failed with nothing recorded and nothing said | none |
@@ -104,6 +109,12 @@ What the extension does:
   rather than a wrong claim that nothing ran. Effects recorded in a call that also called
   `record_no_effect()` are a tool bug: the effects are signed, and a warning is logged on the
   `mcp_call_statements` logger.
+
+  `effects_basis` is inside the signature, and only on `completed` with 0. Neither value this
+  package signs is proof that nothing happened: `declared_readonly` is a hint given at
+  registration, and `tool_affirmed` is the tool's own word about the call. The third value,
+  `ledger_observed`, is for an effect ledger independent of the tool, which this package doesn't
+  have, so it never signs it.
 - **Signing.** Ed25519 over `"AMEP-v0.3" 0x00 "call_statement" 0x00 || JCS(statement without
   proof)`, with `proof: {alg: "Ed25519", kid, v: 2, sig}` and `sig` in lowercase hex. Minting
   refuses impossible statements (`not_executed` with effects, a key without the `observer` role,
@@ -149,14 +160,22 @@ steps with no SDK involved:
 
 1. `invocation` equals the identifier sent;
 2. `args_digest` equals the SHA-256 of the JCS form of the arguments sent. A statement with
-   `args_unbound` instead, for arguments that do hold a number outside I-JSON, leaves the binding
-   not established (`arguments_match` is `None`, `arguments_unbound` is `True`), never a
-   mismatch. If the arguments sent hold no such number, the server received other arguments;
+   `args_unbound` instead, for arguments that hold numbers outside I-JSON at exactly the paths in
+   `args_unbound_paths`, leaves the binding not established (`arguments_match` is `None`,
+   `arguments_unbound` is `True`), never a mismatch. If the arguments sent hold no such number,
+   or hold them at other paths, the server received other arguments. Only the caller, holding the
+   arguments it sent, can check this: with `check_arguments=False` (a third party holding only
+   the statement), `arguments_unbound` is `True` but unverified, a reason the signer asserts;
 3. `proof.kid` names exactly one key in the set, whose `alg` equals `proof.alg`, with the
    `observer` role, not revoked, with `nbf <= t < exp`, and the signature verifies. Ed25519
    acceptance is strict: canonical `R` and `S`, and no small-order or non-canonical public keys.
    Any other `alg` is reported as unsupported;
-4. the disposition and count are possible.
+4. the disposition and count are possible, and `effects_basis` is present exactly for `completed`
+   with 0, with a known value; otherwise the statement is malformed. `CheckResult.effects_basis`
+   reports it, so a completed/0 outcome is never read without its source.
+
+A call that came back with no statement is unattested: `Statements.check` says so, and nothing,
+least of all `not_executed`, is inferred from the silence.
 
 Failing step 1 or 3 means the statement is not evidence. Passing them but failing step 2 is
 evidence of a different fact, that something between client and server changed the arguments
@@ -178,7 +197,7 @@ and 1 is not evidence.
 .venv/bin/python -m pytest
 ```
 
-144 tests: the RFC 8785 vectors, signing and the checking steps (including tampered statements,
+184 tests: the RFC 8785 vectors, signing and the checking steps (including tampered statements,
 key windows, revocation, roles and strict Ed25519), and the extension end to end on the SDK's own
 `Client` and `MCPServer`, in-process and over JSON-RPC streams, on both 2026-07-28 and 2025-11-25.
 
@@ -214,10 +233,14 @@ Two differences between the implementations came up, both where the proposal is 
 are now settled the same way in each (see the proposal's Clarifications):
 
 - A successful call with no effects recorded is `completed` with `effect_count: 0` only when the
-  server knows the tool has none (`readOnlyHint: true`, or `record_no_effect()`); otherwise no
-  statement. `not_executed` is for a refusal before acting only.
-- Arguments holding a number outside I-JSON get `args_unbound: "non_ijson_number"` and no
-  `args_digest`, and the call is never failed for it.
+  server knows the tool has none (`readOnlyHint: true`, or `record_no_effect()`), and says which in
+  `effects_basis`; otherwise no statement, which a client grades unattested. `not_executed` is
+  for a refusal before acting only.
+- Arguments holding a number outside I-JSON get `args_unbound: "non_ijson_number"`, with
+  `args_unbound_paths`, and no `args_digest`, and the call is never failed for it.
+
+`effects_basis`, `args_unbound_paths` and the unattested grade were suggested by Brandon
+(Voicescape) in review of the proposal.
 
 ## License
 

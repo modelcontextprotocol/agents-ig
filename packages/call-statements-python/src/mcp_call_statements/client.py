@@ -166,7 +166,7 @@ class Statements:
         """Check the statement for one of this client's calls against the server's key set."""
         observed = self.call(invocation)
         if observed is None or observed.statement is None:
-            return CheckResult(False, None, None, None, "no statement for this invocation: not established")
+            return CheckResult(False, None, None, None, "no statement for this invocation: unattested, never read as not_executed")
         if key_set is None:
             settings = self.server_settings
             url = settings.get("keys") if settings else None

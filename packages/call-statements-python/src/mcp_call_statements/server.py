@@ -18,8 +18,14 @@ an effect happened. A tool registered with MCP's `readOnlyHint: true` annotation
 by the server's own declaration (see `CallStatements.use_tool_annotations`). See `_disposition`
 for the rules.
 
+A `completed` statement with 0 effects says how the server knows there were none, in
+`effects_basis`: `tool_affirmed` (the tool called `record_no_effect()`) or `declared_readonly`
+(its `readOnlyHint: true` registration). Neither is proof; `ledger_observed`, which would be, is
+never signed here, because this package has no effect ledger independent of the tool.
+
 Arguments holding a number outside I-JSON get `args_unbound: "non_ijson_number"` instead of
-`args_digest`; the call is never failed for it.
+`args_digest`, with `args_unbound_paths`, the JSON Pointer of each such number (never its value);
+the call is never failed for it.
 """
 
 from __future__ import annotations
@@ -61,9 +67,10 @@ from mcp_call_statements.statement import (
     NON_IJSON_NUMBER,
     REVISION,
     Disposition,
+    EffectsBasis,
     args_digest,
-    has_non_ijson_number,
     mint_statement,
+    non_ijson_paths,
 )
 
 __all__ = [
@@ -140,8 +147,8 @@ def record_no_effect() -> None:
     current_call().record_no_effect()
 
 
-def _disposition(record: CallRecord, *, failed: bool) -> tuple[Disposition, int] | None:
-    """The disposition to sign, or `None` for no statement (Result Metadata, requirement 2).
+def _disposition(record: CallRecord, *, failed: bool) -> tuple[Disposition, int, EffectsBasis | None] | None:
+    """The disposition, count and `effects_basis` to sign, or `None` for no statement (Result Metadata, requirement 2).
 
     * `unknown()` was called: no statement.
     * Effects recorded: `completed`, or `failed_after_effects` when the call failed (an error
@@ -149,8 +156,10 @@ def _disposition(record: CallRecord, *, failed: bool) -> tuple[Disposition, int]
     * No effects recorded, and the tool said `not_executed()`: `not_executed`. Only a refusal is
       signed as "nothing ran": a tool that ran and forgot to record an effect must never get a
       signed claim that nothing ran.
-    * No effects recorded, a normal result, and the server knows the tool has no effects (it is
-      registered with `readOnlyHint: true`, or it called `record_no_effect()`): `completed`, 0.
+    * No effects recorded, a normal result, and the server knows the tool has no effects:
+      `completed`, 0, with how it knows. `tool_affirmed` when the tool called `record_no_effect()`
+      (its own word, about this call), else `declared_readonly` when it is registered with
+      `readOnlyHint: true` (a hint, given at registration).
     * Anything else: no statement. A crash may have happened after a downstream effect but
       before the tool could record it, or the tool may have forgotten to record one, so the
       server cannot tell.
@@ -158,11 +167,13 @@ def _disposition(record: CallRecord, *, failed: bool) -> tuple[Disposition, int]
     if record.indeterminate:
         return None
     if record.effect_count > 0:
-        return ("failed_after_effects" if failed else "completed"), record.effect_count
+        return ("failed_after_effects" if failed else "completed"), record.effect_count, None
     if record.refused:
-        return "not_executed", 0
-    if not failed and (record.read_only or record.no_effect):
-        return "completed", 0
+        return "not_executed", 0, None
+    if not failed and record.no_effect:
+        return "completed", 0, "tool_affirmed"
+    if not failed and record.read_only:
+        return "completed", 0, "declared_readonly"
     return None
 
 
@@ -213,6 +224,7 @@ class InMemoryStatementStore:
 class _Request:
     invocation: str
     digest: str | None  # None when the arguments hold a number outside I-JSON (args_unbound)
+    unbound_paths: tuple[str, ...] = ()  # then: the JSON Pointer of each such number
 
 
 class CallStatements(ResourceProvider):
@@ -303,9 +315,10 @@ class CallStatements(ResourceProvider):
         arguments = raw.get("arguments")
         if arguments is not None and not isinstance(arguments, Mapping):
             return None
-        # Numbers outside I-JSON canonicalize differently across implementations: no digest.
-        digest = None if has_non_ijson_number(arguments or {}) else args_digest(arguments)
-        return _Request(invocation=invocation, digest=digest)
+        # Numbers outside I-JSON canonicalize differently across implementations: no digest, and
+        # the path of each instead, so the caller can check they are where it put them.
+        paths = tuple(non_ijson_paths(arguments or {}))
+        return _Request(invocation=invocation, digest=None if paths else args_digest(arguments), unbound_paths=paths)
 
     @staticmethod
     def _client_wants_receipts(ctx: ServerRequestContext[Any, Any]) -> bool:
@@ -329,7 +342,9 @@ class CallStatements(ResourceProvider):
 
     # -- minting
 
-    async def _mint_and_store(self, request: _Request, disposition: Disposition, count: int) -> dict[str, Any]:
+    async def _mint_and_store(
+        self, request: _Request, disposition: Disposition, count: int, effects_basis: EffectsBasis | None
+    ) -> dict[str, Any]:
         statement = mint_statement(
             key=self.key,
             statement_id=f"{self.observed_by}:c-{secrets.token_hex(8)}",
@@ -340,6 +355,8 @@ class CallStatements(ResourceProvider):
             effect_count=count,
             t=int(self._clock()),
             args_unbound=NON_IJSON_NUMBER if request.digest is None else None,
+            args_unbound_paths=list(request.unbound_paths) if request.digest is None else None,
+            effects_basis=effects_basis,
         )
         # Minting: stored before the result is returned.
         await self.store.put(request.invocation, statement)

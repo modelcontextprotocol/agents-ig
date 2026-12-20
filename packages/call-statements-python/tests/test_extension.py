@@ -30,6 +30,7 @@ from mcp_call_statements import (
     check_statement,
     current_call,
     has_non_ijson_number,
+    non_ijson_paths,
     record_no_effect,
 )
 from mcp_call_statements.conformance_fixture import FIXTURE_TOOL, build_server
@@ -62,6 +63,18 @@ def server() -> tuple[MCPServer, CallStatements]:
     def reads_but_fails() -> str:
         """Read-only, but the call fails with nothing recorded."""
         raise RuntimeError("backend down")
+
+    @mcp.tool(annotations=ToolAnnotations(read_only_hint=True))
+    def reads_and_affirms() -> str:
+        """Read-only, and affirms during the call too: the claim about this call wins."""
+        record_no_effect()
+        return "read"
+
+    @mcp.tool(annotations=ToolAnnotations(read_only_hint=True))
+    def reads_but_writes() -> str:
+        """Declared read-only, but records an effect: the record wins over the hint."""
+        current_call().effect()
+        return "wrote"
 
     @mcp.tool()
     def dry_run() -> str:
@@ -181,13 +194,58 @@ async def test_no_statement_when_the_outcome_is_unknown(server: Any, over: str, 
 
 
 @connections
-@pytest.mark.parametrize("tool", ["reads", "dry_run"])
-async def test_completed_without_effects_only_when_known(server: Any, over: str, tool: str) -> None:
-    """readOnlyHint: true on the registration, or record_no_effect() during the call: completed, 0."""
-    mcp, _ = server
+@pytest.mark.parametrize(
+    ("tool", "basis"),
+    [("reads", "declared_readonly"), ("dry_run", "tool_affirmed"), ("reads_and_affirms", "tool_affirmed")],
+)
+async def test_completed_without_effects_only_when_known(server: Any, over: str, tool: str, basis: str) -> None:
+    """readOnlyHint: true on the registration, or record_no_effect() during the call: completed, 0,
+    and effects_basis says which, inside the signature; the checker reports it."""
+    mcp, extension = server
     async with connect(mcp, over, [CallStatementsClient()]) as client:
         s = statement_of(await client.call_tool(tool, None))
         assert s is not None and s["disposition"] == "completed" and s["effect_count"] == 0
+        assert s["effects_basis"] == basis
+        api = client.extension(CallStatementsClient)
+        assert api.last is not None
+        verdict = await api.check(api.last.invocation, key_set=extension.key_set())
+        assert verdict.evidence and verdict.effects_basis == basis
+
+
+@connections
+@pytest.mark.parametrize(
+    ("tool", "args", "disposition", "count"),
+    [
+        (FIXTURE_TOOL, {"outcome": "not_executed", "effects": 0}, "not_executed", 0),
+        (FIXTURE_TOOL, {"outcome": "failed_after_effects", "effects": 1}, "failed_after_effects", 1),
+        ("confused", None, "completed", 1),
+        ("reads_but_writes", None, "completed", 1),
+    ],
+)
+async def test_no_effects_basis_outside_completed_with_zero(
+    server: Any, over: str, tool: str, args: Any, disposition: str, count: int
+) -> None:
+    mcp, extension = server
+    async with connect(mcp, over, [CallStatementsClient()]) as client:
+        s = statement_of(await client.call_tool(tool, args))
+        assert s is not None and (s["disposition"], s["effect_count"]) == (disposition, count)
+        assert "effects_basis" not in s
+        verdict = check_statement(s, extension.key_set(), invocation=s["invocation"], arguments=args)
+        assert verdict.evidence and verdict.effects_basis is None
+
+
+@connections
+async def test_no_statement_is_unattested(server: Any, over: str) -> None:
+    """A successful call with no statement is unattested: never read as not_executed."""
+    mcp, extension = server
+    async with connect(mcp, over, [CallStatementsClient()]) as client:
+        result = await client.call_tool("forgets", None)
+        assert not result.is_error and statement_of(result) is None
+        api = client.extension(CallStatementsClient)
+        assert api.last is not None
+        verdict = await api.check(api.last.invocation, key_set=extension.key_set())
+        assert not verdict.evidence and verdict.disposition is None
+        assert "unattested" in (verdict.reason or "") and "never read as not_executed" in (verdict.reason or "")
 
 
 @connections
@@ -239,9 +297,11 @@ async def test_numbers_outside_ijson_leave_the_arguments_unbound(server: Any, ov
         s = statement_of(result)
         assert not result.is_error and s is not None
         assert s["args_unbound"] == "non_ijson_number" and "args_digest" not in s
+        assert s["args_unbound_paths"] == non_ijson_paths(args)
         assert s["disposition"] == "completed" and s["effect_count"] == 1
         verdict = check_statement(s, extension.key_set(), invocation=s["invocation"], arguments=args)
         assert verdict.evidence and verdict.arguments_match is None and verdict.arguments_unbound
+        assert verdict.args_unbound_paths == tuple(non_ijson_paths(args))
         api = client.extension(CallStatementsClient)
         assert api.last is not None and await api.recover(api.last.invocation) == s
         # Arguments sent with no such number: the server received other arguments.
@@ -327,3 +387,27 @@ async def test_a_rewritten_call_is_detected(server: Any) -> None:
         assert s is not None
         verdict = check_statement(s, extension.key_set(), invocation=s["invocation"], arguments={"n": 2})
         assert verdict.evidence and verdict.arguments_match is False
+
+
+@connections
+async def test_nested_and_array_paths_end_to_end(server: Any, over: str) -> None:
+    mcp, extension = server
+    args = {"order": {"lines": [{"qty": 2**60}, {"qty": 1}, {"qty": -(2**54)}]}, "n": 10**21}
+    async with connect(mcp, over, [CallStatementsClient()]) as client:
+        s = statement_of(await client.call_tool("writes", args))
+        assert s is not None
+        assert s["args_unbound_paths"] == ["/n", "/order/lines/0/qty", "/order/lines/2/qty"]
+
+
+async def test_a_caller_checker_detects_a_moved_big_number_as_a_rewrite(server: Any) -> None:
+    """A hop moves the big number to another path: the server signs the paths it received, and the
+    caller, holding the arguments it sent, sees they differ."""
+    mcp, extension = server
+    sent = {"order": {"lines": [{"qty": 2**60}, {"qty": 1}]}}
+    delivered = {"order": {"lines": [{"qty": 1}, {"qty": 2**60}]}}
+    async with connect(mcp, "stream", [CallStatementsClient()]) as client:
+        s = statement_of(await client.call_tool("writes", delivered))
+        assert s is not None and s["args_unbound_paths"] == ["/order/lines/1/qty"]
+        verdict = check_statement(s, extension.key_set(), invocation=s["invocation"], arguments=sent)
+        assert verdict.evidence and verdict.arguments_match is False and not verdict.arguments_unbound
+        assert "args_unbound_paths" in (verdict.reason or "")

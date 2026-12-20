@@ -169,3 +169,147 @@ def test_task_is_signed_when_present() -> None:
     assert s["task"] == "task-42"
     assert b'"task":"task-42"' in signing_input(s)
     assert check_statement(s, jwk_set([key]), check_arguments=False).evidence
+
+
+# ---------------------------------------------------------------------------------------------
+# effects_basis and args_unbound_paths (clarifications 5 and 6, with Brandon's pins)
+
+
+def _resign(key: SigningKey, statement: dict[str, Any]) -> dict[str, Any]:
+    """Sign a statement as given, bypassing mint_statement's checks: what a careless server could send."""
+    body = {k: v for k, v in statement.items() if k != "proof"}
+    body["proof"] = {"alg": key.alg, "kid": key.kid, "v": 2}
+    body["proof"]["sig"] = key.sign_hex(signing_input(body))
+    return body
+
+
+@pytest.mark.parametrize("basis", ["declared_readonly", "tool_affirmed", "ledger_observed"])
+def test_effects_basis_is_signed_and_reported(basis: str) -> None:
+    key = make_key()
+    s = make_statement(key, effect_count=0, effects_basis=basis)
+    assert s["effects_basis"] == basis
+    r = check_statement(s, jwk_set([key]), invocation=s["invocation"], arguments={"copies": 2, "title": "Dune"})
+    assert r.evidence and r.effect_count == 0 and r.effects_basis == basis
+    other = "ledger_observed" if basis != "ledger_observed" else "tool_affirmed"
+    tampered = check_statement({**s, "effects_basis": other}, jwk_set([key]), check_arguments=False)
+    assert not tampered.evidence and "signature" in (tampered.reason or "")
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"effect_count": 0},  # completed/0 without effects_basis
+        {"effect_count": 0, "effects_basis": "readOnlyHint"},  # not a known basis
+        {"effect_count": 1, "effects_basis": "tool_affirmed"},  # effects_basis with effects
+        {"disposition": "not_executed", "effect_count": 0, "effects_basis": "declared_readonly"},
+        {"disposition": "failed_after_effects", "effect_count": 1, "effects_basis": "tool_affirmed"},
+    ],
+)
+def test_effects_basis_missing_or_misplaced_is_malformed(fields: dict[str, Any]) -> None:
+    key = make_key()
+    s = {k: v for k, v in make_statement(key).items() if k != "effects_basis"} | fields
+    with pytest.raises(ValueError, match="effects_basis"):
+        mint_statement(
+            key=key,
+            statement_id=s["id"],
+            invocation=s["invocation"],
+            digest=s["args_digest"],
+            observed_by=s["observed_by"],
+            disposition=s["disposition"],
+            effect_count=s["effect_count"],
+            t=s["t"],
+            effects_basis=s.get("effects_basis"),
+        )
+    r = check_statement(_resign(key, s), jwk_set([key]), check_arguments=False)
+    assert not r.evidence and "malformed" in (r.reason or "")
+
+
+def test_effects_basis_is_reported_only_for_completed_with_zero() -> None:
+    key = make_key()
+    s = make_statement(key)
+    assert "effects_basis" not in s
+    assert check_statement(s, jwk_set([key]), check_arguments=False).effects_basis is None
+
+
+def test_args_unbound_paths_are_json_pointers_sorted_by_code_units() -> None:
+    from mcp_call_statements import is_unbound_paths, non_ijson_paths
+
+    assert non_ijson_paths({"order": {"lines": [{"qty": 1}, {"qty": 2**60}]}}) == ["/order/lines/1/qty"]
+    assert non_ijson_paths({"z": 2**60, "a": [1, float("inf"), [-(2**60)]], "m": {"n": 1.5}}) == [
+        "/a/1",
+        "/a/2/0",
+        "/z",
+    ]
+    assert non_ijson_paths({"a/b": 2**60, "c~d": 1e21, "": [2**60]}) == ["//0", "/a~1b", "/c~0d"]
+    assert non_ijson_paths({"n": 2**53 - 1, "s": "9007199254740993", "b": True}) == []
+    # UTF-16 code units, as JCS sorts member names (and as JavaScript sorts): U+FF5E after U+1F600.
+    assert non_ijson_paths({"\uff5e": 2**60, "\U0001f600": 2**60}) == ["/\U0001f600", "/\uff5e"]
+    assert is_unbound_paths(["/a", "/b"])
+    for bad in [[], ["/b", "/a"], ["/a", "/a"], ["a"], [""], ["/a~2"], [1], "/a"]:
+        assert not is_unbound_paths(bad), bad
+
+
+def _unbound(key: SigningKey, paths: list[str]) -> dict[str, Any]:
+    return make_statement(key, digest=None, args_unbound="non_ijson_number", args_unbound_paths=paths)
+
+
+def test_a_caller_checker_matches_args_unbound_paths_against_the_arguments_it_sent() -> None:
+    key = make_key()
+    sent = {"order": {"lines": [{"qty": 2**60}, {"qty": 1}]}}
+    s = _unbound(key, ["/order/lines/0/qty"])
+    ok = check_statement(s, jwk_set([key]), invocation=s["invocation"], arguments=sent)
+    assert ok.evidence and ok.arguments_match is None and ok.arguments_unbound
+    assert ok.args_unbound_paths == ("/order/lines/0/qty",)
+    # The server received the big number at another path, or one more: a rewrite.
+    for delivered_paths in (["/order/lines/1/qty"], ["/fee", "/order/lines/0/qty"]):
+        moved = _unbound(key, delivered_paths)
+        r = check_statement(moved, jwk_set([key]), invocation=moved["invocation"], arguments=sent)
+        assert r.evidence and r.arguments_match is False and not r.arguments_unbound
+        assert "changed in transit" in (r.reason or "")
+
+
+def test_a_third_party_sees_only_that_no_binding_was_established() -> None:
+    key = make_key()
+    s = _unbound(key, ["/n"])
+    r = check_statement(s, jwk_set([key]), check_arguments=False)
+    assert r.evidence and r.arguments_match is None and r.arguments_unbound
+    assert "asserted by the signer" in (r.reason or "")
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"args_unbound_paths": None},  # args_unbound without paths
+        {"args_unbound_paths": []},
+        {"args_unbound_paths": ["n"]},
+        {"args_unbound_paths": ["/b", "/a"]},
+    ],
+)
+def test_args_unbound_paths_missing_or_malformed_is_not_evidence(change: dict[str, Any]) -> None:
+    key = make_key()
+    s = _unbound(key, ["/n"])
+    s = {k: v for k, v in s.items() if k != "args_unbound_paths"}
+    if change["args_unbound_paths"] is not None:
+        s["args_unbound_paths"] = change["args_unbound_paths"]
+    r = check_statement(_resign(key, s), jwk_set([key]), arguments={"n": 2**60})
+    assert not r.evidence and "args_unbound_paths" in (r.reason or "")
+
+
+def test_args_unbound_paths_without_args_unbound_is_not_evidence() -> None:
+    key = make_key()
+    s = make_statement(key) | {"args_unbound_paths": ["/n"]}
+    r = check_statement(_resign(key, s), jwk_set([key]), check_arguments=False)
+    assert not r.evidence
+    with pytest.raises(ValueError, match="args_unbound_paths"):
+        make_statement(key, args_unbound_paths=["/n"])
+    with pytest.raises(ValueError, match="args_unbound_paths"):
+        make_statement(key, digest=None, args_unbound="non_ijson_number")
+
+
+def test_paths_keep_member_names_as_they_arrived() -> None:
+    """A member name not in NFC is copied, not normalized, so the caller recomputes the same path."""
+    key = make_key()
+    name = "e\u0301"  # NFD
+    s = _unbound(key, [f"/{name}"])
+    r = check_statement(s, jwk_set([key]), invocation=s["invocation"], arguments={name: 2**60})
+    assert r.evidence and r.arguments_unbound

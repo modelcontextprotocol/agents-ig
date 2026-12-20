@@ -25,6 +25,7 @@ __all__ = [
     "CALL_STATEMENT_KEY",
     "CLIENT_CAPABILITIES_META_KEY",
     "DISPOSITIONS",
+    "EFFECTS_BASES",
     "EXTENSION_ID",
     "INVOCATION_ID_KEY",
     "NON_IJSON_NUMBER",
@@ -32,12 +33,15 @@ __all__ = [
     "SIGNING_PREFIX",
     "CheckResult",
     "Disposition",
+    "EffectsBasis",
     "args_digest",
     "canonical_problems",
     "check_statement",
     "has_non_ijson_number",
+    "is_unbound_paths",
     "mint_statement",
     "new_invocation_id",
+    "non_ijson_paths",
     "signing_input",
 ]
 
@@ -50,6 +54,14 @@ CLIENT_CAPABILITIES_META_KEY = "io.modelcontextprotocol/clientCapabilities"
 Disposition = Literal["completed", "not_executed", "failed_after_effects"]
 DISPOSITIONS: tuple[Disposition, ...] = ("completed", "not_executed", "failed_after_effects")
 
+# `effects_basis`, on a statement that says `completed` with `effect_count` 0: how the server knows
+# there were no effects. Only `ledger_observed` is proof that none happened.
+#   declared_readonly  the tool is registered with MCP's `readOnlyHint: true`: a hint, given at registration
+#   tool_affirmed      the tool affirmed during the call that it had none (`record_no_effect()`): its own word
+#   ledger_observed    an effect ledger independent of the tool observed none (this package never signs it)
+EffectsBasis = Literal["declared_readonly", "tool_affirmed", "ledger_observed"]
+EFFECTS_BASES: tuple[EffectsBasis, ...] = ("declared_readonly", "tool_affirmed", "ledger_observed")
+
 # Signing: "AMEP-v0.3" 0x00 "call_statement" 0x00, then JCS(statement without proof).
 SIGNING_PREFIX = b"AMEP-v0.3\x00call_statement\x00"
 
@@ -57,6 +69,7 @@ MAX_INVOCATION_ID_LENGTH = 256
 _SAFE_INTEGER = 2**53 - 1  # I-JSON (RFC 7493) safe range
 NON_IJSON_NUMBER = "non_ijson_number"  # the `args_unbound` reason
 _HEX = re.compile(r"\A(?:[0-9a-f]{2})+\Z")
+_POINTER = re.compile(r"\A(?:/(?:[^~/]|~[01])*)+\Z")
 
 
 def new_invocation_id() -> str:
@@ -89,6 +102,55 @@ def has_non_ijson_number(value: Any) -> bool:
     if isinstance(value, Sequence) and not isinstance(value, bytes | bytearray):
         return any(has_non_ijson_number(v) for v in value)
     return False
+
+
+def _is_non_ijson(value: Any) -> bool:
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, int):
+        return abs(value) > _SAFE_INTEGER
+    if isinstance(value, float):
+        return not math.isfinite(value) or abs(value) > _SAFE_INTEGER
+    return False
+
+
+def _code_units(text: str) -> bytes:
+    """A sort key that orders strings by UTF-16 code units, as JCS orders member names."""
+    return text.encode("utf-16-be", "surrogatepass")
+
+
+def non_ijson_paths(value: Any) -> list[str]:
+    """`args_unbound_paths`: the JSON Pointer (RFC 6901) of every number outside I-JSON in `value`.
+
+    Sorted by UTF-16 code units, so every implementation gets the same list, and never the numbers
+    themselves. Member names are used exactly as they arrived, never normalized, so the caller can
+    recompute the same paths from the arguments it sent. `{"n": 2**60, "a": [1, 1e400]}` gives
+    `["/a/1", "/n"]`.
+    """
+    out: list[str] = []
+
+    def walk(v: Any, at: str) -> None:
+        if _is_non_ijson(v):
+            out.append(at)
+        elif isinstance(v, Mapping):
+            for k, x in v.items():
+                walk(x, at + "/" + str(k).replace("~", "~0").replace("/", "~1"))
+        elif isinstance(v, Sequence) and not isinstance(v, str | bytes | bytearray):
+            for i, x in enumerate(v):
+                walk(x, f"{at}/{i}")
+
+    walk(value, "")
+    return sorted(out, key=_code_units)
+
+
+def is_unbound_paths(value: Any) -> bool:
+    """A well-formed `args_unbound_paths`: a non-empty list of distinct JSON Pointers to members or
+    elements (never the root, which is the arguments object), sorted by UTF-16 code units."""
+    if not isinstance(value, list) or not value:
+        return False
+    if not all(isinstance(p, str) and _POINTER.match(p) for p in value):
+        return False
+    return all(_code_units(a) < _code_units(b) for a, b in zip(value, value[1:], strict=False))
 
 
 def signing_input(statement: Mapping[str, Any]) -> bytes:
@@ -137,14 +199,25 @@ def mint_statement(
     t: int,
     task: str | None = None,
     args_unbound: str | None = None,
+    args_unbound_paths: Sequence[str] | None = None,
+    effects_basis: EffectsBasis | None = None,
 ) -> dict[str, Any]:
     """Build and sign one call statement (Result Metadata, Signing).
 
     `digest` is the `args_digest`. For arguments holding a number outside I-JSON, pass
-    `digest=None` and `args_unbound="non_ijson_number"` instead.
+    `digest=None`, `args_unbound="non_ijson_number"` and `args_unbound_paths` (see
+    `non_ijson_paths`) instead. `effects_basis` is required for `completed` with 0 effects, and
+    allowed nowhere else.
     """
     if (digest is None) == (args_unbound is None) or args_unbound not in (None, NON_IJSON_NUMBER):
         raise ValueError(f"a statement carries args_digest, or args_unbound {NON_IJSON_NUMBER!r}, not both")
+    if (args_unbound is None) != (args_unbound_paths is None) or (
+        args_unbound_paths is not None and not is_unbound_paths(list(args_unbound_paths))
+    ):
+        raise ValueError("args_unbound_paths comes with args_unbound, as sorted, distinct JSON Pointers")
+    no_effects = disposition == "completed" and effect_count == 0
+    if no_effects != (effects_basis is not None) or (effects_basis is not None and effects_basis not in EFFECTS_BASES):
+        raise ValueError(f"effects_basis (one of {', '.join(EFFECTS_BASES)}) is required for completed with 0, and only there")
     if disposition not in DISPOSITIONS:
         raise ValueError(f"unknown disposition {disposition!r}")
     if effect_count < 0 or (disposition == "not_executed" and effect_count != 0):
@@ -164,9 +237,14 @@ def mint_statement(
         "effect_count": effect_count,
         "t": t,
     }
+    if args_unbound_paths is not None:
+        statement["args_unbound_paths"] = list(args_unbound_paths)
+    if effects_basis is not None:
+        statement["effects_basis"] = effects_basis
     if task is not None:
         statement["task"] = task
-    problems = canonical_problems(statement)
+    # The paths copy member names exactly as they arrived, NFC or not, so the caller can recompute them.
+    problems = canonical_problems({k: v for k, v in statement.items() if k != "args_unbound_paths"})
     if problems:
         raise ValueError("; ".join(problems))
     statement["proof"] = {"alg": key.alg, "kid": key.kid, "v": 2, "sig": key.sign_hex(signing_input(statement))}
@@ -186,8 +264,16 @@ class CheckResult:
     statement is evidence of a different fact: the server signed for this invocation, but for
     other arguments, so something between client and server changed the call. `arguments_match`
     is `None` when step 2 was skipped, or when the statement carries `args_unbound` for arguments
-    that do hold a number outside I-JSON (`arguments_unbound` is then true): the binding to the
-    arguments is not established, which is never a mismatch.
+    that hold numbers outside I-JSON at exactly the paths it lists in `args_unbound_paths`
+    (`arguments_unbound` is then true): the binding to the arguments is not established, which is
+    never a mismatch. With step 2 skipped (a third party holding only the statement),
+    `arguments_unbound` is true for any statement with `args_unbound`, but nothing about it was
+    verified: no binding was established, for a reason the signer asserts.
+
+    `effects_basis` is set exactly when the statement says `completed` with 0 effects, and says how
+    the server knows there were none. Only `ledger_observed` is proof: `declared_readonly` is the
+    tool's `readOnlyHint` and `tool_affirmed` the tool's own word, so report the basis with the
+    outcome, never "no effects" alone.
     """
 
     evidence: bool
@@ -197,6 +283,8 @@ class CheckResult:
     reason: str | None = None
     unsupported_algorithm: bool = False
     arguments_unbound: bool = False
+    args_unbound_paths: tuple[str, ...] | None = None
+    effects_basis: str | None = None
 
     @property
     def describes_the_call_sent(self) -> bool:
@@ -244,6 +332,10 @@ def check_statement(
         statement.get("args_unbound") != NON_IJSON_NUMBER or "args_digest" in statement
     ):
         return _not_evidence("args_unbound is not 'non_ijson_number', or comes with args_digest")
+    if ("args_unbound" in statement) != ("args_unbound_paths" in statement) or (
+        "args_unbound_paths" in statement and not is_unbound_paths(statement["args_unbound_paths"])
+    ):
+        return _not_evidence("args_unbound_paths must come with args_unbound, as sorted, distinct JSON Pointers")
     disposition = statement.get("disposition")
     count = statement.get("effect_count")
     if disposition not in DISPOSITIONS:
@@ -252,18 +344,38 @@ def check_statement(
         return _not_evidence("effect_count is not a non-negative integer")
     if disposition == "not_executed" and count != 0:
         return _not_evidence("not_executed with a non-zero effect_count")
+    no_effects = disposition == "completed" and count == 0
+    basis = statement.get("effects_basis")
+    if no_effects and basis not in EFFECTS_BASES:
+        return _not_evidence("completed with effect_count 0 needs effects_basis: malformed")
+    if not no_effects and "effects_basis" in statement:
+        return _not_evidence("effects_basis outside completed with effect_count 0: malformed")
+    paths = tuple(statement["args_unbound_paths"]) if "args_unbound_paths" in statement else None
 
     # Step 2: it is for these arguments.
     arguments_match: bool | None = None
     reason = None
     unbound = False
+    if not check_arguments and "args_unbound" in statement:
+        # A third party holding only the statement can't verify the reason: it only sees that no
+        # binding was established, for a reason the signer asserts.
+        unbound = True
+        reason = "args_unbound, asserted by the signer and not verified: no binding to the arguments was established"
     if check_arguments:
         sent_unbound = has_non_ijson_number({} if arguments is None else arguments)
         if "args_unbound" in statement:
-            if sent_unbound:
+            if sent_unbound and paths == tuple(non_ijson_paths({} if arguments is None else arguments)):
                 # No digest over these arguments can be shared: the binding is not established.
                 unbound = True
                 reason = "arguments hold a number outside I-JSON: the binding to them is not established"
+            elif sent_unbound:
+                # The numbers outside I-JSON are not where the arguments sent hold them: a hop moved
+                # one, or added one at a new path, so the server received other arguments.
+                arguments_match = False
+                reason = (
+                    "args_unbound_paths differ from the paths of the numbers outside I-JSON in the arguments "
+                    "sent: the call was changed in transit"
+                )
             else:
                 # The arguments sent hold no such number, so the server received other arguments.
                 arguments_match = False
@@ -275,7 +387,16 @@ def check_statement(
             arguments_match = not sent_unbound and statement.get("args_digest") == args_digest(arguments)
             if not arguments_match:
                 reason = "args_digest does not match the arguments sent: the call was changed in transit"
-    return CheckResult(True, arguments_match, disposition, count, reason, arguments_unbound=unbound)
+    return CheckResult(
+        True,
+        arguments_match,
+        disposition,
+        count,
+        reason,
+        arguments_unbound=unbound,
+        args_unbound_paths=paths,
+        effects_basis=basis if no_effects else None,
+    )
 
 
 def _check_signature(statement: Mapping[str, Any], key_set: Mapping[str, Any]) -> CheckResult | None:
