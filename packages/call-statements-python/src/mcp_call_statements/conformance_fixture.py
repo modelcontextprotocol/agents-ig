@@ -2,7 +2,8 @@
 
 It has one tool, `call_statements_conformance_fixture`, taking `{outcome, effects}`:
 
-* `completed`: execute `effects` (at least 1) effects and return a normal result.
+* `completed`: execute `effects` effects and return a normal result (with 0, it affirms it had
+  none, so the statement is `completed` with 0).
 * `not_executed`: refuse before executing anything, as a tool error result.
 * `failed_after_effects`: execute `effects` (at least 1) effects, then return a tool error result.
 * `unknown`: return a tool error result in a state where the server cannot tell whether an
@@ -56,6 +57,9 @@ def build_server(host: str = "127.0.0.1", port: int = 3420) -> tuple[MCPServer, 
         if outcome == "unknown":
             call.unknown()
             raise ToolError("a downstream system stopped answering; whether it acted is unknown")
+        if outcome == "completed" and effects == 0:
+            call.record_no_effect()  # the fixture knows it executed nothing: completed with 0
+            return "executed 0 effect(s)"
         n = max(1, effects)
         for _ in range(n):
             effects_executed["count"] += 1  # the effect
@@ -64,6 +68,7 @@ def build_server(host: str = "127.0.0.1", port: int = 3420) -> tuple[MCPServer, 
             raise ToolError(f"failed after {n} effect(s)")
         return f"executed {n} effect(s)"
 
+    extension.use_tool_annotations(mcp)
     serve_key_set(mcp, extension, KEYS_PATH)
     return mcp, extension
 

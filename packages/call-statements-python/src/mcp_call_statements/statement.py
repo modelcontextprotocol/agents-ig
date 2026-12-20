@@ -7,6 +7,7 @@ Section names in comments are those of the proposal, revision 0.5
 from __future__ import annotations
 
 import hashlib
+import math
 import re
 import secrets
 import unicodedata
@@ -26,6 +27,7 @@ __all__ = [
     "DISPOSITIONS",
     "EXTENSION_ID",
     "INVOCATION_ID_KEY",
+    "NON_IJSON_NUMBER",
     "REVISION",
     "SIGNING_PREFIX",
     "CheckResult",
@@ -33,6 +35,7 @@ __all__ = [
     "args_digest",
     "canonical_problems",
     "check_statement",
+    "has_non_ijson_number",
     "mint_statement",
     "new_invocation_id",
     "signing_input",
@@ -52,6 +55,7 @@ SIGNING_PREFIX = b"AMEP-v0.3\x00call_statement\x00"
 
 MAX_INVOCATION_ID_LENGTH = 256
 _SAFE_INTEGER = 2**53 - 1  # I-JSON (RFC 7493) safe range
+NON_IJSON_NUMBER = "non_ijson_number"  # the `args_unbound` reason
 _HEX = re.compile(r"\A(?:[0-9a-f]{2})+\Z")
 
 
@@ -63,6 +67,28 @@ def new_invocation_id() -> str:
 def args_digest(arguments: Mapping[str, Any] | None) -> str:
     """Lowercase hex SHA-256 of the JCS form of the arguments as received (`{}` when there were none)."""
     return hashlib.sha256(canonicalize({} if arguments is None else arguments)).hexdigest()
+
+
+def has_non_ijson_number(value: Any) -> bool:
+    """True when a parsed JSON value holds, anywhere, a number outside I-JSON.
+
+    That is a number that isn't a finite IEEE 754 double within +/-(2^53 - 1): an `int` beyond
+    the range (2^53 + 1, 10^21), or a `float` that is infinite, NaN, or beyond the range (`1e21`,
+    which a JavaScript peer can't tell from the integer). Such a number canonicalizes differently
+    across implementations (AMEP spec 12.1, "Number range"), so no digest over it can be shared.
+    A fraction like 1.5 is fine.
+    """
+    if isinstance(value, bool) or value is None or isinstance(value, str):
+        return False
+    if isinstance(value, int):
+        return abs(value) > _SAFE_INTEGER
+    if isinstance(value, float):
+        return not math.isfinite(value) or abs(value) > _SAFE_INTEGER
+    if isinstance(value, Mapping):
+        return any(has_non_ijson_number(v) for v in value.values())
+    if isinstance(value, Sequence) and not isinstance(value, bytes | bytearray):
+        return any(has_non_ijson_number(v) for v in value)
+    return False
 
 
 def signing_input(statement: Mapping[str, Any]) -> bytes:
@@ -104,14 +130,21 @@ def mint_statement(
     key: SigningKey,
     statement_id: str,
     invocation: str,
-    digest: str,
+    digest: str | None,
     observed_by: str,
     disposition: Disposition,
     effect_count: int,
     t: int,
     task: str | None = None,
+    args_unbound: str | None = None,
 ) -> dict[str, Any]:
-    """Build and sign one call statement (Result Metadata, Signing)."""
+    """Build and sign one call statement (Result Metadata, Signing).
+
+    `digest` is the `args_digest`. For arguments holding a number outside I-JSON, pass
+    `digest=None` and `args_unbound="non_ijson_number"` instead.
+    """
+    if (digest is None) == (args_unbound is None) or args_unbound not in (None, NON_IJSON_NUMBER):
+        raise ValueError(f"a statement carries args_digest, or args_unbound {NON_IJSON_NUMBER!r}, not both")
     if disposition not in DISPOSITIONS:
         raise ValueError(f"unknown disposition {disposition!r}")
     if effect_count < 0 or (disposition == "not_executed" and effect_count != 0):
@@ -125,7 +158,7 @@ def mint_statement(
         "id": statement_id,
         "kind": "call_statement",
         "invocation": invocation,
-        "args_digest": digest,
+        **({"args_digest": digest} if digest is not None else {"args_unbound": args_unbound}),
         "observed_by": observed_by,
         "disposition": disposition,
         "effect_count": effect_count,
@@ -151,7 +184,10 @@ class CheckResult:
     `evidence` is false when step 1 or 3 fails (or the algorithm is unsupported): the statement
     must not be treated as evidence. When `evidence` is true but `arguments_match` is false, the
     statement is evidence of a different fact: the server signed for this invocation, but for
-    other arguments, so something between client and server changed the call.
+    other arguments, so something between client and server changed the call. `arguments_match`
+    is `None` when step 2 was skipped, or when the statement carries `args_unbound` for arguments
+    that do hold a number outside I-JSON (`arguments_unbound` is then true): the binding to the
+    arguments is not established, which is never a mismatch.
     """
 
     evidence: bool
@@ -160,6 +196,7 @@ class CheckResult:
     effect_count: int | None
     reason: str | None = None
     unsupported_algorithm: bool = False
+    arguments_unbound: bool = False
 
     @property
     def describes_the_call_sent(self) -> bool:
@@ -203,6 +240,10 @@ def check_statement(
         return signed
 
     # Step 4: what it says. A statement whose fields are impossible is malformed, so not evidence.
+    if "args_unbound" in statement and (
+        statement.get("args_unbound") != NON_IJSON_NUMBER or "args_digest" in statement
+    ):
+        return _not_evidence("args_unbound is not 'non_ijson_number', or comes with args_digest")
     disposition = statement.get("disposition")
     count = statement.get("effect_count")
     if disposition not in DISPOSITIONS:
@@ -215,11 +256,26 @@ def check_statement(
     # Step 2: it is for these arguments.
     arguments_match: bool | None = None
     reason = None
+    unbound = False
     if check_arguments:
-        arguments_match = statement.get("args_digest") == args_digest(arguments)
-        if not arguments_match:
-            reason = "args_digest does not match the arguments sent: the call was changed in transit"
-    return CheckResult(True, arguments_match, disposition, count, reason)
+        sent_unbound = has_non_ijson_number({} if arguments is None else arguments)
+        if "args_unbound" in statement:
+            if sent_unbound:
+                # No digest over these arguments can be shared: the binding is not established.
+                unbound = True
+                reason = "arguments hold a number outside I-JSON: the binding to them is not established"
+            else:
+                # The arguments sent hold no such number, so the server received other arguments.
+                arguments_match = False
+                reason = (
+                    "args_unbound, but the arguments sent hold no number outside I-JSON: "
+                    "the call was changed in transit"
+                )
+        else:
+            arguments_match = not sent_unbound and statement.get("args_digest") == args_digest(arguments)
+            if not arguments_match:
+                reason = "args_digest does not match the arguments sent: the call was changed in transit"
+    return CheckResult(True, arguments_match, disposition, count, reason, arguments_unbound=unbound)
 
 
 def _check_signature(statement: Mapping[str, Any], key_set: Mapping[str, Any]) -> CheckResult | None:

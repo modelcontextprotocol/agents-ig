@@ -28,7 +28,8 @@ When a release carries the extension points, the pin becomes a version range.
 ```python
 import time
 from mcp.server import MCPServer
-from mcp_call_statements import CallStatements, SigningKey, current_call, serve_key_set
+from mcp_call_statements import CallStatements, SigningKey, current_call, record_no_effect, serve_key_set
+from mcp_types import ToolAnnotations
 
 now = int(time.time())
 key = SigningKey.generate("tickets-observer-1", nbf=now, exp=now + 90 * 86400)
@@ -38,6 +39,7 @@ statements = CallStatements(
     observed_by="server:tickets.example",
 )
 mcp = MCPServer("tickets", extensions=[statements])
+statements.use_tool_annotations(mcp)   # reads readOnlyHint from the tools' registrations
 serve_key_set(mcp, statements, "/.well-known/call-statement-keys.json")
 
 
@@ -50,6 +52,21 @@ def close_ticket(ticket: str) -> str:
     tickets.close(ticket)            # the effect
     call.effect()                    # recorded once it has happened
     return "closed"
+
+
+@mcp.tool(annotations=ToolAnnotations(read_only_hint=True))
+def get_ticket(ticket: str) -> str:   # no effects, by the server's own declaration
+    return tickets.get(ticket)
+
+
+@mcp.tool()
+def reopen_ticket(ticket: str) -> str:
+    if tickets.is_open(ticket):
+        record_no_effect()           # this call had no effects, and the tool knows it
+        return "already open"
+    tickets.reopen(ticket)
+    current_call().effect()
+    return "reopened"
 ```
 
 What the extension does:
@@ -66,20 +83,27 @@ What the extension does:
 - **`args_digest`.** The middleware reads the raw request params, so the digest is SHA-256 over
   the RFC 8785 (JCS) form of the arguments exactly as received, before validation or defaults
   (`{}` when there were none). JCS is implemented in `jcs.py` and tested against the RFC 8785
-  number vectors.
+  number vectors. Arguments holding a number outside I-JSON (an `int` beyond ±(2^53 − 1), or a
+  `float` beyond it or not finite, such as `1e21` or `inf`) canonicalize differently across
+  implementations (AMEP spec 12.1, "Number range"). The call still runs, and the statement
+  carries `args_unbound: "non_ijson_number"` instead of `args_digest`.
 - **Dispositions.** The tool says what it did through `current_call()`:
 
   | The call | Statement |
   |---|---|
-  | returned a normal result | `completed`, with the effects recorded (0 or more) |
+  | returned a normal result after recording effects | `completed`, with the count |
   | failed after recording effects | `failed_after_effects`, with the count |
-  | failed after `not_executed()`, with no effects | `not_executed`, 0 |
+  | said `not_executed()`, with no effects | `not_executed`, 0 |
+  | returned a normal result with no effects, from a tool registered with `readOnlyHint: true` or one that called `record_no_effect()` | `completed`, 0 |
   | called `unknown()` | none |
+  | returned a normal result with nothing recorded and nothing known | none |
   | failed with nothing recorded and nothing said | none |
 
-  The last row is deliberate: a tool that crashed may have executed a downstream effect it never
-  got to record, so the server cannot tell, and the proposal says it then returns no statement
-  rather than a wrong `not_executed`.
+  The last two rows are deliberate: a tool that crashed, or simply forgot `effect()`, may have
+  executed an effect it never recorded, so the server cannot tell, and it returns no statement
+  rather than a wrong claim that nothing ran. Effects recorded in a call that also called
+  `record_no_effect()` are a tool bug: the effects are signed, and a warning is logged on the
+  `mcp_call_statements` logger.
 - **Signing.** Ed25519 over `"AMEP-v0.3" 0x00 "call_statement" 0x00 || JCS(statement without
   proof)`, with `proof: {alg: "Ed25519", kid, v: 2, sig}` and `sig` in lowercase hex. Minting
   refuses impossible statements (`not_executed` with effects, a key without the `observer` role,
@@ -124,7 +148,10 @@ the call ran nor that it didn't.
 steps with no SDK involved:
 
 1. `invocation` equals the identifier sent;
-2. `args_digest` equals the SHA-256 of the JCS form of the arguments sent;
+2. `args_digest` equals the SHA-256 of the JCS form of the arguments sent. A statement with
+   `args_unbound` instead, for arguments that do hold a number outside I-JSON, leaves the binding
+   not established (`arguments_match` is `None`, `arguments_unbound` is `True`), never a
+   mismatch. If the arguments sent hold no such number, the server received other arguments;
 3. `proof.kid` names exactly one key in the set, whose `alg` equals `proof.alg`, with the
    `observer` role, not revoked, with `nbf <= t < exp`, and the signature verifies. Ed25519
    acceptance is strict: canonical `R` and `S`, and no small-order or non-canonical public keys.
@@ -151,7 +178,7 @@ and 1 is not evidence.
 .venv/bin/python -m pytest
 ```
 
-106 tests: the RFC 8785 vectors, signing and the checking steps (including tampered statements,
+144 tests: the RFC 8785 vectors, signing and the checking steps (including tampered statements,
 key windows, revocation, roles and strict Ed25519), and the extension end to end on the SDK's own
 `Client` and `MCPServer`, in-process and over JSON-RPC streams, on both 2026-07-28 and 2025-11-25.
 
@@ -183,14 +210,14 @@ Checked both ways, on 2026-07-28 and 2025-11-25 over streamable HTTP:
 - `args_digest` over ten sets of awkward arguments (number formatting, escapes, UTF-16 member
   order, non-BMP characters) equals the digest from the JCS in the conformance suite in all ten.
 
-Two differences between the implementations came up, both where the proposal is quiet:
+Two differences between the implementations came up, both where the proposal is quiet, and both
+are now settled the same way in each (see the proposal's Clarifications):
 
-- A successful call that executed no effects is `completed` with `effect_count: 0` here; the
-  TypeScript reference signs `not_executed` for it.
-- The TypeScript reference refuses to digest arguments that hold numbers beyond ±2^53, applying
-  the I-JSON rule for statements to the arguments as well. Here the arguments are digested as
-  RFC 8785 does it (a number becomes the nearest double), and the I-JSON rule applies only to the
-  statement itself.
+- A successful call with no effects recorded is `completed` with `effect_count: 0` only when the
+  server knows the tool has none (`readOnlyHint: true`, or `record_no_effect()`); otherwise no
+  statement. `not_executed` is for a refusal before acting only.
+- Arguments holding a number outside I-JSON get `args_unbound: "non_ijson_number"` and no
+  `args_digest`, and the call is never failed for it.
 
 ## License
 

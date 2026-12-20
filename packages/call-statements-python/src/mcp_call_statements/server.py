@@ -12,14 +12,21 @@
   never lists them.
 
 A tool says what it did through `current_call()`: `effect()` for each effect it executes,
-`not_executed()` when it refuses or rejects the call before doing anything, and `unknown()`
-when it cannot tell whether an effect happened. See `_disposition` for the rules.
+`not_executed()` when it refuses or rejects the call before doing anything,
+`record_no_effect()` when the call has no effects, and `unknown()` when it cannot tell whether
+an effect happened. A tool registered with MCP's `readOnlyHint: true` annotation has no effects
+by the server's own declaration (see `CallStatements.use_tool_annotations`). See `_disposition`
+for the rules.
+
+Arguments holding a number outside I-JSON get `args_unbound: "non_ijson_number"` instead of
+`args_digest`; the call is never failed for it.
 """
 
 from __future__ import annotations
 
 import contextvars
 import json
+import logging
 import secrets
 import time
 import unicodedata
@@ -51,9 +58,11 @@ from mcp_call_statements.statement import (
     EXTENSION_ID,
     INVOCATION_ID_KEY,
     MAX_INVOCATION_ID_LENGTH,
+    NON_IJSON_NUMBER,
     REVISION,
     Disposition,
     args_digest,
+    has_non_ijson_number,
     mint_statement,
 )
 
@@ -64,7 +73,10 @@ __all__ = [
     "InMemoryStatementStore",
     "StatementStore",
     "current_call",
+    "record_no_effect",
 ]
+
+logger = logging.getLogger("mcp_call_statements")
 
 DEFAULT_RECOVERY_TEMPLATE = "amep-receipt://{invocation}"
 
@@ -80,6 +92,8 @@ class CallRecord:
         self.effect_count = 0
         self.refused = False
         self.indeterminate = False
+        self.no_effect = False
+        self.read_only = False  # set by the server: the tool is registered with readOnlyHint: true
 
     def effect(self, count: int = 1) -> None:
         """Record `count` effects as executed. Call it once an effect has happened."""
@@ -90,6 +104,15 @@ class CallRecord:
     def not_executed(self) -> None:
         """Say that the call executed nothing: a refusal, or arguments rejected before any effect."""
         self.refused = True
+
+    def record_no_effect(self) -> None:
+        """Affirm that this call has no effects (a lookup, a validation, a dry run).
+
+        Without it, or the tool's `readOnlyHint: true` annotation, a normal result with no effect
+        recorded gets no statement: the server can't tell "had no effects" from "forgot to record
+        them". Effects recorded in the same call are a tool bug: they are signed, and logged.
+        """
+        self.no_effect = True
 
     def unknown(self) -> None:
         """Say that whether an effect happened can't be told (a downstream crash, a timeout).
@@ -112,28 +135,34 @@ def current_call() -> CallRecord:
     return record if record is not None else _Untracked()
 
 
+def record_no_effect() -> None:
+    """Affirm that the call being handled has no effects: `current_call().record_no_effect()`."""
+    current_call().record_no_effect()
+
+
 def _disposition(record: CallRecord, *, failed: bool) -> tuple[Disposition, int] | None:
     """The disposition to sign, or `None` for no statement (Result Metadata, requirement 2).
 
     * `unknown()` was called: no statement.
-    * The call returned a normal result: `completed`, with the effects recorded.
-    * The call failed (an error result or an error response) after recording effects:
-      `failed_after_effects`.
-    * The call failed with no effects recorded, and the tool said `not_executed()`: `not_executed`.
-    * The call failed with no effects recorded and nothing said: no statement. A crash may have
-      happened after a downstream effect but before the tool could record it, so the server
-      cannot tell, and it never guesses `not_executed`.
+    * Effects recorded: `completed`, or `failed_after_effects` when the call failed (an error
+      result or an error response), with their count.
+    * No effects recorded, and the tool said `not_executed()`: `not_executed`. Only a refusal is
+      signed as "nothing ran": a tool that ran and forgot to record an effect must never get a
+      signed claim that nothing ran.
+    * No effects recorded, a normal result, and the server knows the tool has no effects (it is
+      registered with `readOnlyHint: true`, or it called `record_no_effect()`): `completed`, 0.
+    * Anything else: no statement. A crash may have happened after a downstream effect but
+      before the tool could record it, or the tool may have forgotten to record one, so the
+      server cannot tell.
     """
     if record.indeterminate:
         return None
-    if not failed:
-        if record.refused and record.effect_count == 0:
-            return "not_executed", 0
-        return "completed", record.effect_count
     if record.effect_count > 0:
-        return "failed_after_effects", record.effect_count
+        return ("failed_after_effects" if failed else "completed"), record.effect_count
     if record.refused:
         return "not_executed", 0
+    if not failed and (record.read_only or record.no_effect):
+        return "completed", 0
     return None
 
 
@@ -183,7 +212,7 @@ class InMemoryStatementStore:
 @dataclass(frozen=True)
 class _Request:
     invocation: str
-    digest: str
+    digest: str | None  # None when the arguments hold a number outside I-JSON (args_unbound)
 
 
 class CallStatements(ResourceProvider):
@@ -224,6 +253,26 @@ class CallStatements(ResourceProvider):
         self.recovery_template = recovery_template
         self.published_keys = list(published_keys)
         self._clock = clock
+        self._tools: Any = None
+
+    def use_tool_annotations(self, server: Any) -> None:
+        """Read MCP's `readOnlyHint` annotation from the server's own tool registrations.
+
+        `server` is the `MCPServer` (anything with an async `list_tools()` returning tools with
+        `annotations`). A tool registered with `readOnlyHint: true` has no effects by the server's
+        own declaration, so a normal result from it with nothing recorded is signed `completed`
+        with 0. Without this, such a tool needs `record_no_effect()`.
+        """
+        self._tools = server
+
+    async def _read_only(self, name: str) -> bool:
+        if self._tools is None:
+            return False
+        for tool in await self._tools.list_tools():
+            if tool.name == name:
+                annotations = tool.annotations
+                return annotations is not None and annotations.read_only_hint is True
+        return False
 
     # -- what the server advertises and publishes
 
@@ -254,7 +303,9 @@ class CallStatements(ResourceProvider):
         arguments = raw.get("arguments")
         if arguments is not None and not isinstance(arguments, Mapping):
             return None
-        return _Request(invocation=invocation, digest=args_digest(arguments))
+        # Numbers outside I-JSON canonicalize differently across implementations: no digest.
+        digest = None if has_non_ijson_number(arguments or {}) else args_digest(arguments)
+        return _Request(invocation=invocation, digest=digest)
 
     @staticmethod
     def _client_wants_receipts(ctx: ServerRequestContext[Any, Any]) -> bool:
@@ -288,6 +339,7 @@ class CallStatements(ResourceProvider):
             disposition=disposition,
             effect_count=count,
             t=int(self._clock()),
+            args_unbound=NON_IJSON_NUMBER if request.digest is None else None,
         )
         # Minting: stored before the result is returned.
         await self.store.put(request.invocation, statement)
@@ -363,6 +415,14 @@ class _StatementMiddleware(MethodMiddleware):
             _current.reset(token)
         if not isinstance(result, CallToolResult):
             return result  # e.g. input_required: the call has not finished, so there is no statement yet
+        if record.no_effect and record.effect_count > 0:
+            logger.warning(
+                "tool %r recorded %d effect(s) and also affirmed it had none; the effects are signed",
+                params.name,
+                record.effect_count,
+            )
+        if record.effect_count == 0 and not record.no_effect and not result.is_error:
+            record.read_only = await self.extension._read_only(params.name)
         outcome = _disposition(record, failed=bool(result.is_error))
         if outcome is None:
             return result

@@ -18,6 +18,7 @@ from mcp.client import advertise
 from mcp.client._memory import InMemoryTransport
 from mcp.server import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
+from mcp_types import ToolAnnotations
 
 from mcp_call_statements import (
     CALL_STATEMENT_KEY,
@@ -28,6 +29,8 @@ from mcp_call_statements import (
     args_digest,
     check_statement,
     current_call,
+    has_non_ijson_number,
+    record_no_effect,
 )
 from mcp_call_statements.conformance_fixture import FIXTURE_TOOL, build_server
 
@@ -50,10 +53,38 @@ def server() -> tuple[MCPServer, CallStatements]:
         """Fails without saying what it did."""
         raise RuntimeError("downstream crashed")
 
-    @mcp.tool()
+    @mcp.tool(annotations=ToolAnnotations(read_only_hint=True))
     def reads(q: str = "all") -> str:
-        """Completes without effects."""
+        """Completes without effects, as its registration declares."""
         return f"read {q}"
+
+    @mcp.tool(annotations=ToolAnnotations(read_only_hint=True))
+    def reads_but_fails() -> str:
+        """Read-only, but the call fails with nothing recorded."""
+        raise RuntimeError("backend down")
+
+    @mcp.tool()
+    def dry_run() -> str:
+        """A write tool that affirms, during the call, that this call had no effects."""
+        record_no_effect()
+        return "nothing to do"
+
+    @mcp.tool()
+    def forgets() -> str:
+        """A write tool that ran and recorded nothing: it may have acted."""
+        return "done"
+
+    @mcp.tool()
+    def confused() -> str:
+        """Records an effect and also affirms it had none: a tool bug."""
+        current_call().effect()
+        record_no_effect()
+        return "done"
+
+    @mcp.tool()
+    def writes(n: Any = None, order: Any = None) -> str:
+        current_call().effect()
+        return "ok"
 
     @mcp.tool()
     def refuses_quietly() -> str:
@@ -150,11 +181,95 @@ async def test_no_statement_when_the_outcome_is_unknown(server: Any, over: str, 
 
 
 @connections
-async def test_completed_without_effects(server: Any, over: str) -> None:
+@pytest.mark.parametrize("tool", ["reads", "dry_run"])
+async def test_completed_without_effects_only_when_known(server: Any, over: str, tool: str) -> None:
+    """readOnlyHint: true on the registration, or record_no_effect() during the call: completed, 0."""
     mcp, _ = server
     async with connect(mcp, over, [CallStatementsClient()]) as client:
-        s = statement_of(await client.call_tool("reads", {"q": "x"}))
+        s = statement_of(await client.call_tool(tool, None))
         assert s is not None and s["disposition"] == "completed" and s["effect_count"] == 0
+
+
+@connections
+@pytest.mark.parametrize("tool", ["forgets", "reads_but_fails"])
+async def test_no_statement_when_nothing_was_recorded_and_no_effects_are_not_known(
+    server: Any, over: str, tool: str
+) -> None:
+    """A write tool that ran and recorded nothing may have acted: never a signed claim that nothing ran."""
+    mcp, extension = server
+    async with connect(mcp, over, [CallStatementsClient()]) as client:
+        assert statement_of(await client.call_tool(tool, None)) is None
+        api = client.extension(CallStatementsClient)
+        assert api.last is not None and await extension.store.get(api.last.invocation) is None
+
+
+@connections
+async def test_a_refusal_is_not_executed(server: Any, over: str) -> None:
+    mcp, _ = server
+    async with connect(mcp, over, [CallStatementsClient()]) as client:
+        s = statement_of(await client.call_tool(FIXTURE_TOOL, {"outcome": "not_executed", "effects": 0}))
+        assert s is not None and s["disposition"] == "not_executed" and s["effect_count"] == 0
+
+
+async def test_effects_with_a_no_effect_affirmation_are_signed(server: Any, caplog: Any) -> None:
+    mcp, _ = server
+    async with connect(mcp, "stream", [CallStatementsClient()]) as client:
+        s = statement_of(await client.call_tool("confused", None))
+        assert s is not None and s["disposition"] == "completed" and s["effect_count"] == 1
+    assert any("confused" in r.getMessage() and "affirmed it had none" in r.getMessage() for r in caplog.records)
+
+
+UNBOUND = {
+    "2^53 + 1": {"n": 2**53 + 1},
+    "-(2^53 + 1)": {"n": -(2**53 + 1)},
+    "1e21 as an integer": {"n": 10**21},
+    "1e21 as a float": {"n": 1e21},
+    "nested": {"order": {"lines": [{"qty": 1}, {"qty": 2**60}]}},
+}
+
+
+@connections
+@pytest.mark.parametrize("label", list(UNBOUND))
+async def test_numbers_outside_ijson_leave_the_arguments_unbound(server: Any, over: str, label: str) -> None:
+    """The call runs; the statement carries args_unbound and no args_digest; never a mismatch."""
+    mcp, extension = server
+    args = UNBOUND[label]
+    async with connect(mcp, over, [CallStatementsClient()]) as client:
+        result = await client.call_tool("writes", args)
+        s = statement_of(result)
+        assert not result.is_error and s is not None
+        assert s["args_unbound"] == "non_ijson_number" and "args_digest" not in s
+        assert s["disposition"] == "completed" and s["effect_count"] == 1
+        verdict = check_statement(s, extension.key_set(), invocation=s["invocation"], arguments=args)
+        assert verdict.evidence and verdict.arguments_match is None and verdict.arguments_unbound
+        api = client.extension(CallStatementsClient)
+        assert api.last is not None and await api.recover(api.last.invocation) == s
+        # Arguments sent with no such number: the server received other arguments.
+        other = check_statement(s, extension.key_set(), invocation=s["invocation"], arguments={"n": 1})
+        assert other.evidence and other.arguments_match is False
+
+
+@connections
+@pytest.mark.parametrize("args", [{"n": 2**53 - 1}, {"n": -(2**53 - 1)}, {"n": 1.5}])
+async def test_numbers_inside_ijson_are_digested(server: Any, over: str, args: dict[str, Any]) -> None:
+    mcp, extension = server
+    async with connect(mcp, over, [CallStatementsClient()]) as client:
+        s = statement_of(await client.call_tool("writes", args))
+        assert s is not None and s["args_digest"] == args_digest(args) and "args_unbound" not in s
+        verdict = check_statement(s, extension.key_set(), invocation=s["invocation"], arguments=args)
+        assert verdict.evidence and verdict.arguments_match is True and not verdict.arguments_unbound
+
+
+def test_detection_over_parsed_json_text() -> None:
+    import json
+
+    for text in ['{"n":9007199254740993}', '{"n":-9007199254740993}', '{"n":1000000000000000000000}',
+                 '{"n":1e21}', '{"n":1e400}', '{"a":[{"b":[9007199254740992]}]}']:
+        assert has_non_ijson_number(json.loads(text)), text
+    for text in ['{"n":9007199254740991}', '{"n":-9007199254740991}', '{"n":1.5}', '{"n":1e-300}',
+                 '{"s":"9007199254740993"}', '{"b":true}']:
+        assert not has_non_ijson_number(json.loads(text)), text
+    assert has_non_ijson_number({"n": float("nan")})
 
 
 @connections
