@@ -1,4 +1,4 @@
-"""`io.modelcontextprotocol/call-statements` (revision 0.5) for the MCP Python SDK.
+"""`io.modelcontextprotocol/call-statements` (revision 0.6) for the MCP Python SDK.
 
 Server: `CallStatements` (an extension) and `current_call()` (what a tool reports it did).
 Client: `CallStatementsClient`. Checking: `check_statement`, standalone, with no SDK involved.

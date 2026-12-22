@@ -8,6 +8,8 @@ It has one tool, `call_statements_conformance_fixture`, taking `{outcome, effect
 * `failed_after_effects`: execute `effects` (at least 1) effects, then return a tool error result.
 * `unknown`: return a tool error result in a state where the server cannot tell whether an
   effect happened.
+* `no_basis`: return a normal result without recording effects or affirming it had none, so the
+  server doesn't know whether the call had effects and signs no statement.
 
 Called with no arguments it behaves as `{outcome: "completed", effects: 1}`. The effects are a
 counter. The key set is served over plain HTTP on the loopback address the server listens on.
@@ -32,7 +34,7 @@ from mcp_call_statements.server import CallStatements, current_call, serve_key_s
 FIXTURE_TOOL = "call_statements_conformance_fixture"
 KEYS_PATH = "/.well-known/call-statement-keys.json"
 
-Outcome = Literal["completed", "not_executed", "failed_after_effects", "unknown"]
+Outcome = Literal["completed", "not_executed", "failed_after_effects", "unknown", "no_basis"]
 
 
 def build_server(host: str = "127.0.0.1", port: int = 3420) -> tuple[MCPServer, CallStatements]:
@@ -57,6 +59,8 @@ def build_server(host: str = "127.0.0.1", port: int = 3420) -> tuple[MCPServer, 
         if outcome == "unknown":
             call.unknown()
             raise ToolError("a downstream system stopped answering; whether it acted is unknown")
+        if outcome == "no_basis":
+            return "done; effects not recorded"  # nothing tells the server it had no effects
         if outcome == "completed" and effects == 0:
             call.record_no_effect()  # the fixture knows it executed nothing: completed with 0
             return "executed 0 effect(s)"

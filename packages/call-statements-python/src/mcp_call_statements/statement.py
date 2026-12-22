@@ -1,6 +1,6 @@
 """Call statements: what they contain, the bytes they sign, and how a checker reads them.
 
-Section names in comments are those of the proposal, revision 0.5
+Section names in comments are those of the proposal, revision 0.6
 (modelcontextprotocol/agents-ig#31, `proposals/0000-amep-evidence-extension.md`).
 """
 
@@ -46,7 +46,7 @@ __all__ = [
 ]
 
 EXTENSION_ID = "io.modelcontextprotocol/call-statements"
-REVISION = "0.5"
+REVISION = "0.6"
 INVOCATION_ID_KEY = "io.modelcontextprotocol/invocation-id"
 CALL_STATEMENT_KEY = "io.modelcontextprotocol/call-statement"
 CLIENT_CAPABILITIES_META_KEY = "io.modelcontextprotocol/clientCapabilities"

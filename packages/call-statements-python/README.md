@@ -1,6 +1,6 @@
 # call-statements-python
 
-A Python implementation of the `io.modelcontextprotocol/call-statements` extension, revision 0.5
+A Python implementation of the `io.modelcontextprotocol/call-statements` extension, revision 0.6
 ([agents-ig#31](https://github.com/modelcontextprotocol/agents-ig/pull/31),
 `proposals/0000-amep-evidence-extension.md`), on the extension points of the
 [MCP Python SDK](https://github.com/modelcontextprotocol/python-sdk) (SEP-3371,
@@ -71,9 +71,9 @@ def reopen_ticket(ticket: str) -> str:
 
 What the extension does:
 
-- **Negotiation.** `settings()` gives `{revision: "0.5", keys, receiptRecovery}`, which the SDK
+- **Negotiation.** `settings()` gives `{revision: "0.6", keys, receiptRecovery}`, which the SDK
   advertises in `server/discover` (2026-07-28) or in the `initialize` result (2025-11-25 and
-  earlier). A call gets a statement only if the client advertised revision `"0.5"` with
+  earlier). A call gets a statement only if the client advertised revision `"0.6"` with
   `wantsReceipts: true`: from the request's `_meta` client capabilities on 2026-07-28, which are
   authoritative for that request, and from `initialize` on earlier versions. A client revision
   the server does not know does not enable the extension.
@@ -147,7 +147,7 @@ async with Client(url, extensions=[CallStatementsClient()]) as client:
         print(verdict.disposition, verdict.effect_count)
 ```
 
-The client advertises `{revision: "0.5", wantsReceipts: true}` and gives every `tools/call` a
+The client advertises `{revision: "0.6", wantsReceipts: true}` and gives every `tools/call` a
 fresh invocation identifier (`i-` and 128 random bits in base64url) unless the caller set one. A
 malformed statement never fails the call. `recover(invocation)` reads a lost statement through
 `resources/read`; when that fails, the outcome is not established, which is neither evidence that
@@ -179,7 +179,7 @@ least of all `not_executed`, is inferred from the silence.
 
 Failing step 1 or 3 means the statement is not evidence. Passing them but failing step 2 is
 evidence of a different fact, that something between client and server changed the arguments
-(`arguments_match` is `False`), as the clarification to revision 0.5 says.
+(`arguments_match` is `False`), as the proposal says (Checking a Statement).
 
 From the command line:
 
@@ -197,7 +197,7 @@ and 1 is not evidence.
 .venv/bin/python -m pytest
 ```
 
-184 tests: the RFC 8785 vectors, signing and the checking steps (including tampered statements,
+190 tests: the RFC 8785 vectors, signing and the checking steps (including tampered statements,
 key windows, revocation, roles and strict Ed25519), and the extension end to end on the SDK's own
 `Client` and `MCPServer`, in-process and over JSON-RPC streams, on both 2026-07-28 and 2025-11-25.
 
@@ -214,7 +214,9 @@ node dist/index.js server --url http://127.0.0.1:3420/mcp \
     --scenario sep-9997-call-statements --spec-version 2025-11-25 --force
 ```
 
-Both pass 27/27. (`--force` is needed because extension scenarios are not on the spec timeline.)
+Both pass 28/28, including the no-statement row for `no_basis`. The two Composition with Tasks rows are
+skipped, because this package doesn't run tasks and its fixture has no task tool. (`--force` is needed
+because extension scenarios are not on the spec timeline.)
 
 ## Interoperability with the TypeScript reference
 
@@ -230,7 +232,8 @@ Checked both ways, on 2026-07-28 and 2025-11-25 over streamable HTTP:
   order, non-BMP characters) equals the digest from the JCS in the conformance suite in all ten.
 
 Two differences between the implementations came up, both where the proposal is quiet, and both
-are now settled the same way in each (see the proposal's Clarifications):
+are now settled the same way in each (the proposal's Result Metadata, requirements 4 and 5, in
+revision 0.6):
 
 - A successful call with no effects recorded is `completed` with `effect_count: 0` only when the
   server knows the tool has none (`readOnlyHint: true`, or `record_no_effect()`), and says which in

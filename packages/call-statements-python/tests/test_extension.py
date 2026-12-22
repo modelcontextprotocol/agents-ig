@@ -131,7 +131,7 @@ async def test_the_server_advertises_its_settings(server: Any, over: str) -> Non
     async with connect(mcp, over, [CallStatementsClient()]) as client:
         settings = client.server_capabilities.extensions[EXTENSION_ID]
         assert settings == {
-            "revision": "0.5",
+            "revision": "0.6",
             "keys": extension.keys_url,
             "receiptRecovery": "amep-receipt://{invocation}",
         }
@@ -249,6 +249,19 @@ async def test_no_statement_is_unattested(server: Any, over: str) -> None:
 
 
 @connections
+async def test_the_fixture_no_basis_outcome_gets_no_statement(server: Any, over: str) -> None:
+    """The conformance fixture's `no_basis` outcome: a success with nothing known about its effects."""
+    mcp, extension = server
+    async with connect(mcp, over, [CallStatementsClient()]) as client:
+        result = await client.call_tool(FIXTURE_TOOL, {"outcome": "no_basis"})
+        assert not result.is_error and statement_of(result) is None
+        api = client.extension(CallStatementsClient)
+        assert api.last is not None
+        assert await api.recover(api.last.invocation) is None
+        assert await extension.store.get(api.last.invocation) is None
+
+
+@connections
 @pytest.mark.parametrize("tool", ["forgets", "reads_but_fails"])
 async def test_no_statement_when_nothing_was_recorded_and_no_effects_are_not_known(
     server: Any, over: str, tool: str
@@ -355,10 +368,11 @@ async def test_a_client_supplied_invocation_is_echoed(server: Any, over: str) ->
     "ad",
     [
         None,  # extension not advertised at all
-        {"revision": "0.5"},  # no wantsReceipts
-        {"revision": "0.5", "wantsReceipts": False},
+        {"revision": "0.6"},  # no wantsReceipts
+        {"revision": "0.6", "wantsReceipts": False},
         {"revision": "0.9", "wantsReceipts": True},  # a revision the server does not know
-        {"revision": 0.5, "wantsReceipts": True},  # revision is a string
+        {"revision": "0.5", "wantsReceipts": True},  # the earlier revision: exact match, so no statements
+        {"revision": 0.6, "wantsReceipts": True},  # revision is a string
     ],
 )
 async def test_no_statement_unless_asked_for(server: Any, over: str, ad: dict[str, Any] | None) -> None:
@@ -372,7 +386,7 @@ async def test_no_statement_unless_asked_for(server: Any, over: str, ad: dict[st
 @connections
 async def test_no_statement_without_an_invocation_id(server: Any, over: str) -> None:
     mcp, _ = server
-    ad = advertise(EXTENSION_ID, {"revision": "0.5", "wantsReceipts": True})
+    ad = advertise(EXTENSION_ID, {"revision": "0.6", "wantsReceipts": True})
     async with connect(mcp, over, [ad]) as client:
         assert statement_of(await client.call_tool(FIXTURE_TOOL)) is None
         too_long = "i-" + "a" * 300
